@@ -3,7 +3,7 @@ import { FreeLlmRouter } from "./freeLlmRouter";
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 export interface Goal {
@@ -165,7 +165,16 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
   /**
    * Get daily steps for a specific goal
    */
-  static async getDailySteps(goalId: string): Promise<GoalDailyStep[]> {
+  static async getDailySteps(goalId: string, telegramUserId: number): Promise<GoalDailyStep[]> {
+    const { data: goal, error: goalError } = await supabase
+      .from("goals")
+      .select("id")
+      .eq("id", goalId)
+      .eq("telegram_user_id", telegramUserId)
+      .single();
+
+    if (goalError || !goal) throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
+
     const { data, error } = await supabase
       .from("goal_daily_steps")
       .select("*")
@@ -261,25 +270,20 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
 
     if (error || !steps?.length) return;
 
-    let streak = 0;
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
     let checkDate = today;
+    const completedDates = new Set(steps.filter((step) => step.is_completed).map((step) => step.date));
+    const previousDate = (date: string) => {
+      const previous = new Date(`${date}T00:00:00.000Z`);
+      previous.setUTCDate(previous.getUTCDate() - 1);
+      return previous.toISOString().slice(0, 10);
+    };
 
-    for (const step of steps) {
-      if (step.date === checkDate && step.is_completed) {
-        streak++;
-        // Move to previous day
-        const prev = new Date(checkDate);
-        prev.setDate(prev.getDate() - 1);
-        checkDate = prev.toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-      } else if (step.date === checkDate && !step.is_completed) {
-        // Today not completed yet, check yesterday
-        const prev = new Date(checkDate);
-        prev.setDate(prev.getDate() - 1);
-        checkDate = prev.toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-      } else {
-        break;
-      }
+    if (!completedDates.has(checkDate)) checkDate = previousDate(checkDate);
+    let streak = 0;
+    while (completedDates.has(checkDate)) {
+      streak++;
+      checkDate = previousDate(checkDate);
     }
 
     await supabase
@@ -291,7 +295,7 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
   /**
    * Get goal progress summary (for dashboard)
    */
-  static async getGoalProgress(goalId: string): Promise<{
+  static async getGoalProgress(goalId: string, telegramUserId: number): Promise<{
     totalSteps: number;
     completedSteps: number;
     streak: number;
@@ -301,6 +305,7 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       .from("goals")
       .select("streak_count")
       .eq("id", goalId)
+      .eq("telegram_user_id", telegramUserId)
       .single();
 
     if (goalError) throw goalError;
@@ -328,16 +333,26 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
    */
   static async regenerateDailySteps(
     goalId: string,
-    newInput: CreateGoalInput
+    newInput: CreateGoalInput,
+    telegramUserId: number
   ): Promise<GoalDailyStep[]> {
+    const { data: goal, error: goalError } = await supabase
+      .from("goals")
+      .select("id")
+      .eq("id", goalId)
+      .eq("telegram_user_id", telegramUserId)
+      .single();
+    if (goalError || !goal) throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
+
     // Delete future uncompleted steps
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-    await supabase
+    const { error: deleteError } = await supabase
       .from("goal_daily_steps")
       .delete()
       .eq("goal_id", goalId)
       .gte("date", today)
       .eq("is_completed", false);
+    if (deleteError) throw deleteError;
 
     // Generate new steps
     return this.generateDailyStepsForGoal(goalId, newInput);

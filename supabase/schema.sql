@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS notifications_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_queue_status_send_at ON notifications_queue(status, send_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_queue_user_send_payload
+    ON notifications_queue(telegram_user_id, send_at, payload);
 
 -- ----------------------------------------------------------------------------
 -- 4. ACADEMIC: SUBJECTS, SUBJECT MATERIALS & EXAMS/ASSIGNMENTS
@@ -210,6 +212,23 @@ CREATE TABLE IF NOT EXISTS cached_visuals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cached_visuals_material ON cached_visuals(material_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cached_visuals_material_type
+    ON cached_visuals(material_id, visual_type);
+
+-- Backend access uses the service-role key; browser/anon access is denied.
+ALTER TABLE user_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notifications_queue ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subjects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subject_materials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE exams_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE goals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE goal_daily_steps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finance_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE debts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE brain_dumps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE daily_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cached_visuals ENABLE ROW LEVEL SECURITY;
 
 -- ----------------------------------------------------------------------------
 -- AUTOMATIC UPDATED_AT TRIGGERS

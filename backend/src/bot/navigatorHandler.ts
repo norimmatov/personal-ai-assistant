@@ -4,7 +4,7 @@ import { FreeLlmRouter } from '../services/freeLlmRouter';
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const ALLOWED_TELEGRAM_USER_ID = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
@@ -88,6 +88,7 @@ async function handleTaskDone(ctx: Context, taskId: string): Promise<void> {
     .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID);
 
   if (error) throw error;
+  await cancelTaskNotifications(taskId);
 
   // Calculate delay minutes if any
   const { data: schedule } = await supabase
@@ -194,6 +195,7 @@ async function handleTaskSkipped(ctx: Context, taskId: string): Promise<void> {
     .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID);
 
   if (error) throw error;
+  await cancelTaskNotifications(taskId);
 
   await ctx.editMessageText(
     '❌ *Vazifa o\'tkazib yuborildi*\n\n' +
@@ -369,6 +371,17 @@ Javob faqat JSON formatida: { "questions": [ { "question": "...", "options": ["A
   } catch (error) {
     console.error('[NavigatorHandler] Micro-quiz generation failed:', error);
   }
+}
+
+async function cancelTaskNotifications(taskId: string): Promise<void> {
+  const { error } = await supabase
+    .from('notifications_queue')
+    .update({ status: 'expired', updated_at: new Date().toISOString() })
+    .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
+    .eq('status', 'scheduled')
+    .contains('payload', { taskId });
+
+  if (error) throw error;
 }
 
 /**

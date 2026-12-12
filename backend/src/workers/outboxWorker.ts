@@ -11,7 +11,7 @@ const TASHKENT_TZ = 'Asia/Tashkent';
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const telegramBot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN!);
@@ -144,14 +144,21 @@ async function processNotification(notification: any): Promise<void> {
   }
 
   // Mark as sending
-  await supabase
+  const { data: claimed, error: claimError } = await supabase
     .from('notifications_queue')
     .update({ status: 'sending', updated_at: now.toISOString() })
-    .eq('id', notification.id);
+    .eq('id', notification.id)
+    .eq('status', 'scheduled')
+    .select('id')
+    .maybeSingle();
+  if (claimError) throw claimError;
+  if (!claimed) return;
 
   try {
     const payload = notification.payload as NotificationPayload;
-    let messageText = payload.text;
+    let messageText = payload.type === 'evening_summary'
+      ? await generateEveningSummary()
+      : payload.text;
 
     // Add delay note if sending late
     if (stalenessAction === 'send_with_delay_note') {
@@ -178,7 +185,7 @@ async function processNotification(notification: any): Promise<void> {
     );
 
     // Mark as sent with message_id
-    await supabase
+    const { error: sentError } = await supabase
       .from('notifications_queue')
       .update({
         status: 'sent',
@@ -186,8 +193,19 @@ async function processNotification(notification: any): Promise<void> {
         updated_at: now.toISOString(),
       })
       .eq('id', notification.id);
+    if (sentError) {
+      console.error(`[OutboxWorker] Message ${sentMessage.message_id} was sent, but its queue status could not be updated:`, sentError);
+      return;
+    }
 
     console.log(`[OutboxWorker] Notification ${notification.id} sent successfully (message_id: ${sentMessage.message_id})`);
+    if (payload.type === 'evening_summary') {
+      try {
+        await scheduleEveningSummary();
+      } catch (scheduleError) {
+        console.error('[OutboxWorker] Failed to schedule next evening summary:', scheduleError);
+      }
+    }
   } catch (error: any) {
     console.error(`[OutboxWorker] Failed to send notification ${notification.id}:`, error.message);
 
@@ -197,7 +215,7 @@ async function processNotification(notification: any): Promise<void> {
     const maxRetries = isCritical ? 5 : 3;
 
     if (newRetryCount >= maxRetries) {
-      await supabase
+      const { error: updateError } = await supabase
         .from('notifications_queue')
         .update({
           status: 'failed',
@@ -206,9 +224,10 @@ async function processNotification(notification: any): Promise<void> {
           updated_at: now.toISOString(),
         })
         .eq('id', notification.id);
+      if (updateError) throw updateError;
       console.log(`[OutboxWorker] Notification ${notification.id} failed after ${maxRetries} retries`);
     } else {
-      await supabase
+      const { error: updateError } = await supabase
         .from('notifications_queue')
         .update({
           status: 'scheduled', // Re-queue for retry
@@ -217,6 +236,7 @@ async function processNotification(notification: any): Promise<void> {
           updated_at: now.toISOString(),
         })
         .eq('id', notification.id);
+      if (updateError) throw updateError;
       console.log(`[OutboxWorker] Notification ${notification.id} re-queued for retry (attempt ${newRetryCount}/${maxRetries})`);
     }
   }
@@ -357,7 +377,7 @@ export async function scheduleRoutineReminders(schedule: any): Promise<void> {
 
   // Insert all reminders into queue
   for (const reminder of reminders) {
-    await supabase
+    const { error } = await supabase
       .from('notifications_queue')
       .upsert({
         telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
@@ -369,11 +389,12 @@ export async function scheduleRoutineReminders(schedule: any): Promise<void> {
       }, {
         onConflict: 'telegram_user_id,send_at,payload',
       });
+    if (error) throw error;
   }
 
   // Schedule grace period check (10 minutes after start_time)
   const gracePeriodTime = new Date(startTime.getTime() + graceMinutes * 60 * 1000);
-  await supabase
+  const { error } = await supabase
     .from('notifications_queue')
     .upsert({
       telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
@@ -389,6 +410,7 @@ export async function scheduleRoutineReminders(schedule: any): Promise<void> {
     }, {
       onConflict: 'telegram_user_id,send_at,payload',
     });
+  if (error) throw error;
 
   console.log(`[OutboxWorker] Scheduled ${reminders.length} routine reminders + 1 grace period for task ${id}`);
 }
@@ -405,7 +427,7 @@ export async function scheduleEveningSummary(date?: Date): Promise<void> {
     .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
     .single();
 
-  const summaryTime = settings?.evening_summary_time || '22:00:00';
+  const summaryTime = settings?.evening_summary_time || '21:00:00';
   const [hours, minutes] = summaryTime.split(':').map(Number);
 
   const sendAt = new Date(targetDate);
@@ -416,7 +438,7 @@ export async function scheduleEveningSummary(date?: Date): Promise<void> {
     sendAt.setDate(sendAt.getDate() + 1);
   }
 
-  await supabase
+  const { error } = await supabase
     .from('notifications_queue')
     .upsert({
       telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
@@ -431,6 +453,7 @@ export async function scheduleEveningSummary(date?: Date): Promise<void> {
     }, {
       onConflict: 'telegram_user_id,send_at,payload',
     });
+  if (error) throw error;
 
   console.log(`[OutboxWorker] Evening summary scheduled for ${sendAt.toLocaleString('uz-UZ', { timeZone: TASHKENT_TZ })}`);
 }
@@ -463,7 +486,7 @@ export async function scheduleDebtReminders(): Promise<void> {
 
       if (remindDate > now) {
         const typeLabel = debt.type === 'lent' ? 'Qarz bergan' : 'Qarz olgan';
-        await supabase
+        const { error } = await supabase
           .from('notifications_queue')
           .upsert({
             telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
@@ -478,6 +501,7 @@ export async function scheduleDebtReminders(): Promise<void> {
           }, {
             onConflict: 'telegram_user_id,send_at,payload',
           });
+        if (error) throw error;
       }
     }
   }
@@ -510,7 +534,7 @@ export async function scheduleExamReminders(): Promise<void> {
       remindDate.setHours(10, 0, 0, 0); // 10:00 AM reminder
 
       if (remindDate > now) {
-        await supabase
+        const { error } = await supabase
           .from('notifications_queue')
           .upsert({
             telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
@@ -525,6 +549,7 @@ export async function scheduleExamReminders(): Promise<void> {
           }, {
             onConflict: 'telegram_user_id,send_at,payload',
           });
+        if (error) throw error;
       }
     }
   }

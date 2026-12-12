@@ -5,7 +5,7 @@ import * as subjectStudyService from '../services/subjectStudyService';
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const ALLOWED_TELEGRAM_USER_ID = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
@@ -142,8 +142,9 @@ Qaysi formatni istaysiz?`;
 export async function handleVisualSelector(ctx: Context, materialId: string, format: 'image' | 'diagram' | 'flowchart' | 'all') {
   const { data: material } = await supabase
     .from('subject_materials')
-    .select('title, ai_notes')
+    .select('title, ai_notes, subjects!inner(telegram_user_id)')
     .eq('id', materialId)
+    .eq('subjects.telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
     .single();
 
   // Generate visual prompt using Free LLM
@@ -200,7 +201,7 @@ export async function handleVisualSelector(ctx: Context, materialId: string, for
       visual_data: visualContent,
       created_at: new Date().toISOString(),
     }, {
-      onConflict: 'material_id',
+      onConflict: 'material_id,visual_type',
     });
 
   if (error) {

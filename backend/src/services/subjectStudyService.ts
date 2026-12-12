@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const ALLOWED_TELEGRAM_USER_ID = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
@@ -33,6 +33,14 @@ export async function registerSubjectMaterial(
   title: string,
   fileUrl: string
 ): Promise<void> {
+  const { data: subject, error: subjectError } = await supabase
+    .from('subjects')
+    .select('id')
+    .eq('id', subjectId)
+    .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
+    .single();
+  if (subjectError || !subject) throw new Error('Subject not found');
+
   const { error } = await supabase
     .from('subject_materials')
     .insert({
@@ -56,11 +64,13 @@ export async function analyzeSubjectMaterial(
   topic: string
 ): Promise<SubjectMaterialData> {
   // First check if already analyzed (cached)
-  const { data: existing } = await supabase
+  const { data: existing, error: existingError } = await supabase
     .from('subject_materials')
-    .select('*')
+    .select('*, subjects!inner(telegram_user_id)')
     .eq('id', materialId)
+    .eq('subjects.telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
     .single();
+  if (existingError || !existing) throw new Error('Subject material not found');
 
   if (existing && existing.lazy_status === 'analyzed' && existing.ai_notes) {
     // Return cached data
@@ -159,13 +169,14 @@ export async function getSubjectMaterial(
   materialId: string,
   topic: string
 ): Promise<SubjectMaterialData> {
-  const { data: material } = await supabase
+  const { data: material, error } = await supabase
     .from('subject_materials')
-    .select('*')
+    .select('*, subjects!inner(telegram_user_id)')
     .eq('id', materialId)
+    .eq('subjects.telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
     .single();
 
-  if (!material) {
+  if (error || !material) {
     throw new Error('Subject material not found');
   }
 

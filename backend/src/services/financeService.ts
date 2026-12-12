@@ -3,7 +3,7 @@ import { FreeLlmRouter } from "./freeLlmRouter";
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 export interface FinanceTransaction {
@@ -370,13 +370,12 @@ export class FinanceService {
     dueDate.setHours(9, 0, 0, 0); // 9 AM reminder
 
     const payload = {
-      type: "debt_reminder",
-      title: "💰 Qarz eslatmasi",
-      message: `${debt.type === "borrowed" ? "Siz qarz oldingiz" : "Siz qarz bergansiz"}: ${debt.person_name} - ${Number(debt.remaining_amount).toLocaleString()} so'm ${debt.type === "borrowed" ? "qaytaring" : "olib keling"}.`,
-      debt_id: debt.id,
+      type: "critical",
+      text: `💰 Qarz eslatmasi\n\n${debt.type === "borrowed" ? "Siz qarz oldingiz" : "Siz qarz bergansiz"}: ${debt.person_name} - ${Number(debt.remaining_amount).toLocaleString()} so'm ${debt.type === "borrowed" ? "qaytaring" : "olib keling"}.`,
+      debtId: debt.id,
     };
 
-    await supabase.from("notifications_queue").insert({
+    const { error } = await supabase.from("notifications_queue").insert({
       telegram_user_id: debt.telegram_user_id,
       payload,
       send_at: dueDate.toISOString(),
@@ -384,6 +383,7 @@ export class FinanceService {
       is_critical: true,
       retry_count: 0,
     });
+    if (error) throw error;
   }
 
   /**

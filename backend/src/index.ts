@@ -1,6 +1,11 @@
-import "reflect-metadata";
-require("dotenv").config();
+require("dotenv").config({
+  path: require("path").resolve(
+    process.cwd(),
+    require("path").basename(process.cwd()) === "backend" ? "../.env" : ".env"
+  ),
+});
 
+import { createHmac, timingSafeEqual } from "crypto";
 import express from "express";
 import cors from "cors";
 import { createClient } from "@supabase/supabase-js";
@@ -45,8 +50,8 @@ app.use((req: express.Request, res: express.Response, next: express.NextFunction
 app.use(
   cors({
     origin: process.env.CORS_ORIGIN || "*",
-    methods: ["GET", "POST", "PUT", "DELETE"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-request-tz"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-request-tz", "x-telegram-user-id", "x-telegram-init-data"],
   })
 );
 
@@ -58,7 +63,6 @@ app.get("/health", (req: express.Request, res: express.Response) => {
   res.json({
     status: "ok",
     timezone: process.env.TZ,
-    allowed_telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
   });
 });
 
@@ -67,7 +71,7 @@ app.get("/health", (req: express.Request, res: express.Response) => {
 // =============================================================================
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const telegramBot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN!);
@@ -193,11 +197,46 @@ telegramBot.catch((err) => {
 // =============================================================================
 // Auth middleware for Web API - strict Telegram ID check
 const webAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const telegramUserId = Number(req.headers["x-telegram-user-id"]);
-  if (isNaN(telegramUserId) || telegramUserId !== ALLOWED_TELEGRAM_USER_ID) {
-    console.warn(`[Web API Access Denied]: user ID ${telegramUserId}`);
-    return res.status(403).json({ error: "Sizda kirish huquqi yo'q." });
+  const deny = () => res.status(403).json({ error: "Sizda kirish huquqi yo'q." });
+  const userIdHeader = Number(req.headers["x-telegram-user-id"]);
+
+  if (process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test") {
+    if (userIdHeader === ALLOWED_TELEGRAM_USER_ID) return next();
+    return deny();
   }
+
+  const initData = req.header("x-telegram-init-data");
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  if (!initData || !botToken) return deny();
+
+  const params = new URLSearchParams(initData);
+  const receivedHash = params.get("hash");
+  const authDate = Number(params.get("auth_date"));
+  const userValue = params.get("user");
+  if (!receivedHash || !Number.isFinite(authDate) || !userValue) return deny();
+
+  const ageSeconds = Math.floor(Date.now() / 1000) - authDate;
+  if (ageSeconds < -60 || ageSeconds > 86400) return deny();
+
+  const dataCheckString = Array.from(params.entries())
+    .filter(([key]) => key !== "hash")
+    .map(([key, value]) => `${key}=${value}`)
+    .sort()
+    .join("\n");
+  const secretKey = createHmac("sha256", "WebAppData").update(botToken).digest();
+  const expectedHash = createHmac("sha256", secretKey).update(dataCheckString).digest();
+  const providedHash = Buffer.from(receivedHash, "hex");
+  if (providedHash.length !== expectedHash.length || !timingSafeEqual(providedHash, expectedHash)) {
+    return deny();
+  }
+
+  try {
+    const user = JSON.parse(userValue);
+    if (Number(user.id) !== ALLOWED_TELEGRAM_USER_ID) return deny();
+  } catch {
+    return deny();
+  }
+
   next();
 };
 
@@ -213,13 +252,21 @@ app.get("/api/health", webAuth, (req: express.Request, res: express.Response) =>
 // --- User Settings (AI intent driven only) ---
 app.get("/api/settings", webAuth, async (req: express.Request, res: express.Response) => {
   try {
-    const { data, error } = await supabase
+    const { data: existing, error } = await supabase
       .from("user_settings")
       .select("*")
       .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
-      .single();
+      .maybeSingle();
 
     if (error) throw error;
+    if (existing) return res.json(existing);
+
+    const { data, error: insertError } = await supabase
+      .from("user_settings")
+      .insert({ telegram_user_id: ALLOWED_TELEGRAM_USER_ID })
+      .select()
+      .single();
+    if (insertError) throw insertError;
     res.json(data);
   } catch (err) {
     console.error("[Settings Fetch Error]", err);
@@ -232,33 +279,55 @@ app.patch("/api/settings", webAuth, async (req: express.Request, res: express.Re
     const { notification_interval_minutes, theme_mode, evening_summary_time, grace_period_minutes } = req.body;
 
     // Validate allowed values
-    if (notification_interval_minutes && !([30, 60] as number[]).includes(notification_interval_minutes)) {
+    if (notification_interval_minutes !== undefined && !([30, 60] as number[]).includes(notification_interval_minutes)) {
       return res.status(400).json({ error: "notification_interval_minutes 30 yoki 60 bo'lishi kerak." });
     }
-    if (theme_mode && !["night", "day", "auto"].includes(theme_mode)) {
+    if (theme_mode !== undefined && !["night", "day", "auto"].includes(theme_mode)) {
       return res.status(400).json({ error: "theme_mode 'night' | 'day' | 'auto' bo'lishi kerak." });
     }
-    if (grace_period_minutes && grace_period_minutes < 1) {
+    if (grace_period_minutes !== undefined && (!Number.isInteger(grace_period_minutes) || grace_period_minutes < 1)) {
       return res.status(400).json({ error: "grace_period_minutes 1 dan kichik bo'lmasligi kerak." });
     }
 
-    const { data, error } = await supabase
-      .from("user_settings")
-      .upsert(
-        {
-          telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
-          ...(notification_interval_minutes && { notification_interval_minutes }),
-          ...(theme_mode && { theme_mode }),
-          ...(evening_summary_time && { evening_summary_time }),
-          ...(grace_period_minutes && { grace_period_minutes }),
-        },
-        { onConflict: "telegram_user_id" }
-      )
-      .select()
-      .single();
+    if (
+      evening_summary_time !== undefined &&
+      !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(evening_summary_time)
+    ) {
+      return res.status(400).json({ error: "evening_summary_time HH:MM yoki HH:MM:SS formatida bo'lishi kerak." });
+    }
 
-    if (error) throw error;
-    res.json(data);
+    const updates = {
+      ...(notification_interval_minutes !== undefined && { notification_interval_minutes }),
+      ...(theme_mode !== undefined && { theme_mode }),
+      ...(evening_summary_time !== undefined && { evening_summary_time }),
+      ...(grace_period_minutes !== undefined && { grace_period_minutes }),
+    };
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: "Kamida bitta sozlama yuborilishi kerak." });
+    }
+
+    const { data: existing, error: lookupError } = await supabase
+      .from("user_settings")
+      .select("id")
+      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+
+    const result = existing
+      ? await supabase
+          .from("user_settings")
+          .update(updates)
+          .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+          .select()
+          .single()
+      : await supabase
+          .from("user_settings")
+          .insert({ telegram_user_id: ALLOWED_TELEGRAM_USER_ID, ...updates })
+          .select()
+          .single();
+
+    if (result.error) throw result.error;
+    res.json(result.data);
   } catch (err) {
     console.error("[Settings Update Error]", err);
     res.status(500).json({ error: "Sozlamalar saqlanmadi." });
@@ -398,10 +467,18 @@ app.get("/api/subjects", webAuth, async (req: express.Request, res: express.Resp
 
 app.get("/api/subject-materials", webAuth, async (req: express.Request, res: express.Response) => {
   try {
+    const { data: subjects, error: subjectsError } = await supabase
+      .from("subjects")
+      .select("id")
+      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID);
+    if (subjectsError) throw subjectsError;
+    const subjectIds = (subjects || []).map((subject) => subject.id);
+    if (subjectIds.length === 0) return res.json([]);
+
     const { data, error } = await supabase
       .from("subject_materials")
       .select("*")
-      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+      .in("subject_id", subjectIds)
       .order("lazy_status", { ascending: true });
 
     if (error) throw error;
@@ -417,15 +494,22 @@ app.patch("/api/subject-materials/:id", webAuth, async (req: express.Request, re
     const { id } = req.params;
     const { lazy_status, ai_notes, quiz_json } = req.body;
 
-    const updates: any = { telegram_user_id: ALLOWED_TELEGRAM_USER_ID };
+    const { data: subjects, error: subjectsError } = await supabase
+      .from("subjects")
+      .select("id")
+      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID);
+    if (subjectsError) throw subjectsError;
+
+    const updates: any = {};
     if (lazy_status) updates.lazy_status = lazy_status;
-    if (ai_notes) updates.ai_notes = ai_notes;
-    if (quiz_json) updates.quiz_json = quiz_json;
+    if (ai_notes !== undefined) updates.ai_notes = ai_notes;
+    if (quiz_json !== undefined) updates.quiz_json = quiz_json;
 
     const { data, error } = await supabase
       .from("subject_materials")
       .update(updates)
       .eq("id", id)
+      .in("subject_id", (subjects || []).map((subject) => subject.id))
       .select()
       .single();
 
@@ -442,8 +526,8 @@ app.get("/api/exams-assignments", webAuth, async (req: express.Request, res: exp
   try {
     const { data, error } = await supabase
       .from("exams_assignments")
-      .select("*")
-      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+      .select("*, subjects!inner(telegram_user_id)")
+      .eq("subjects.telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
       .order("due_date", { ascending: true });
 
     if (error) throw error;
@@ -456,16 +540,26 @@ app.get("/api/exams-assignments", webAuth, async (req: express.Request, res: exp
 
 app.post("/api/exams-assignments", webAuth, async (req: express.Request, res: express.Response) => {
   try {
-    const { title, type, due_date } = req.body;
+    const { subject_id, title, type, due_date } = req.body;
 
-    if (!title || !type || !due_date) {
-      return res.status(400).json({ error: "Title, type va due_date majburiy." });
+    if (!subject_id || !title || !type || !due_date) {
+      return res.status(400).json({ error: "subject_id, title, type va due_date majburiy." });
+    }
+
+    const { data: subject, error: subjectError } = await supabase
+      .from("subjects")
+      .select("id")
+      .eq("id", subject_id)
+      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+      .single();
+    if (subjectError || !subject) {
+      return res.status(404).json({ error: "Fan topilmadi." });
     }
 
     const { data, error } = await supabase
       .from("exams_assignments")
       .insert({
-        telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
+        subject_id,
         title,
         type,
         due_date: new Date(due_date),
@@ -516,7 +610,7 @@ app.post("/api/goals", webAuth, async (req: express.Request, res: express.Respon
 app.get("/api/goals/:goal_id/daily-steps", webAuth, async (req: express.Request, res: express.Response) => {
   try {
     const { goal_id } = req.params;
-    const steps = await GoalsService.getDailySteps(goal_id);
+    const steps = await GoalsService.getDailySteps(goal_id, ALLOWED_TELEGRAM_USER_ID);
     res.json(steps);
   } catch (err) {
     console.error("[Daily Steps Fetch Error]", err);
@@ -532,6 +626,14 @@ app.post("/api/goals/:goal_id/daily-steps", webAuth, async (req: express.Request
     if (!step_title) {
       return res.status(400).json({ error: "Step title majburiy." });
     }
+
+    const { data: goal, error: goalError } = await supabase
+      .from("goals")
+      .select("id")
+      .eq("id", goal_id)
+      .eq("telegram_user_id", ALLOWED_TELEGRAM_USER_ID)
+      .single();
+    if (goalError || !goal) return res.status(404).json({ error: "Maqsad topilmadi." });
 
     const duration = Math.max(10, Math.min(30, duration_minutes ?? 15));
 
@@ -585,7 +687,7 @@ app.get("/api/goals/today/steps", webAuth, async (req: express.Request, res: exp
 app.get("/api/goals/:goal_id/progress", webAuth, async (req: express.Request, res: express.Response) => {
   try {
     const { goal_id } = req.params;
-    const progress = await GoalsService.getGoalProgress(goal_id);
+    const progress = await GoalsService.getGoalProgress(goal_id, ALLOWED_TELEGRAM_USER_ID);
     res.json(progress);
   } catch (err) {
     console.error("[Goal Progress Error]", err);
@@ -598,7 +700,7 @@ app.post("/api/goals/:goal_id/regenerate-steps", webAuth, async (req: express.Re
   try {
     const { goal_id } = req.params;
     const { title, description, target_date } = req.body;
-    const steps = await GoalsService.regenerateDailySteps(goal_id, { title, description, target_date });
+    const steps = await GoalsService.regenerateDailySteps(goal_id, { title, description, target_date }, ALLOWED_TELEGRAM_USER_ID);
     res.json(steps);
   } catch (err) {
     console.error("[Regenerate Steps Error]", err);

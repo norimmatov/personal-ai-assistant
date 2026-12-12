@@ -32,6 +32,16 @@ const getTelegramUserId = (): number => {
   return Number(import.meta.env.VITE_ALLOWED_TELEGRAM_USER_ID || 123456789);
 };
 
+const getApiHeaders = (includeJsonContentType = false): Record<string, string> => {
+  const headers: Record<string, string> = {
+    "x-telegram-user-id": String(getTelegramUserId()),
+  };
+  const initData = (window as any).Telegram?.WebApp?.initData;
+  if (initData) headers["x-telegram-init-data"] = initData;
+  if (includeJsonContentType) headers["Content-Type"] = "application/json";
+  return headers;
+};
+
 export function App() {
   const [telegramUserId, setTelegramUserId] = useState<number>(getTelegramUserId());
   const [activeTab, setActiveTab] = useState<"kabinet" | "fanlar" | "moliya">("kabinet");
@@ -48,6 +58,7 @@ export function App() {
   const [goals, setGoals] = useState<any[]>([]);
   const [todaySteps, setTodaySteps] = useState<any[]>([]);
   const [financeSummary, setFinanceSummary] = useState<any>(null);
+  const [transactions, setTransactions] = useState<any[]>([]);
   const [debts, setDebts] = useState<any[]>([]);
   const [financialAdvice, setFinancialAdvice] = useState<any>(null);
 
@@ -73,7 +84,7 @@ export function App() {
   const fetchAllData = async () => {
     setLoading(true);
     try {
-      const headers = { "x-telegram-user-id": String(telegramUserId), "Content-Type": "application/json" };
+      const headers = getApiHeaders(true);
 
       const [
         settingsRes,
@@ -142,7 +153,7 @@ export function App() {
     try {
       await fetch("/api/settings", {
         method: "PATCH",
-        headers: { "x-telegram-user-id": String(telegramUserId), "Content-Type": "application/json" },
+        headers: getApiHeaders(true),
         body: JSON.stringify({ theme_mode: nextMode })
       });
     } catch (e) {
@@ -154,7 +165,7 @@ export function App() {
     try {
       const res = await fetch(`/api/goals/steps/${stepId}/complete`, {
         method: "PATCH",
-        headers: { "x-telegram-user-id": String(telegramUserId) }
+        headers: getApiHeaders()
       });
       if (res.ok) {
         fetchAllData();
@@ -170,7 +181,7 @@ export function App() {
     try {
       const res = await fetch("/api/goals", {
         method: "POST",
-        headers: { "x-telegram-user-id": String(telegramUserId), "Content-Type": "application/json" },
+        headers: getApiHeaders(true),
         body: JSON.stringify({ title: newGoalTitle, description: newGoalDesc })
       });
       if (res.ok) {
@@ -189,7 +200,7 @@ export function App() {
     try {
       const res = await fetch("/api/finance-transactions", {
         method: "POST",
-        headers: { "x-telegram-user-id": String(telegramUserId), "Content-Type": "application/json" },
+        headers: getApiHeaders(true),
         body: JSON.stringify({
           type: newTxType,
           category: newTxCategory,
@@ -219,7 +230,7 @@ export function App() {
     try {
       const res = await fetch(`/api/debts/${debtId}/repay`, {
         method: "POST",
-        headers: { "x-telegram-user-id": String(telegramUserId), "Content-Type": "application/json" },
+        headers: getApiHeaders(true),
         body: JSON.stringify({ amount })
       });
       if (res.ok) {
@@ -740,9 +751,9 @@ export function App() {
 
                 <input
                   type="text"
-                  placeholder="Manba / Izoh (ixtiyoriy)"
-                  value={newTxDesc}
-                  onChange={(e) => setNewTxDesc(e.target.value)}
+                  placeholder="Manba (ixtiyoriy)"
+                  value={newTxSource}
+                  onChange={(e) => setNewTxSource(e.target.value)}
                   className="px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-sm"
                 />
 
@@ -754,6 +765,29 @@ export function App() {
                   Qo'shish
                 </button>
               </form>
+            </div>
+
+            <div className="p-6 rounded-2xl border border-[var(--border)] bg-[var(--card)] shadow-sm">
+              <h2 className="text-lg font-bold mb-4">So'nggi operatsiyalar</h2>
+              {transactions.length === 0 ? (
+                <p className="text-sm text-[var(--secondary)]">Hozircha operatsiyalar yo'q.</p>
+              ) : (
+                <div className="space-y-2">
+                  {transactions.map((transaction: any) => (
+                    <div key={transaction.id} className="flex items-center justify-between gap-4 p-3 rounded-lg border border-[var(--border)] bg-[var(--bg)]">
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium truncate">{transaction.category}</div>
+                        <div className="text-xs text-[var(--secondary)]">
+                          {transaction.description || transaction.source || new Date(transaction.transaction_date).toLocaleDateString("uz-UZ", { timeZone: "Asia/Tashkent" })}
+                        </div>
+                      </div>
+                      <div className={`shrink-0 text-sm font-mono font-semibold ${transaction.type === "income" ? "text-emerald-500" : "text-red-500"}`}>
+                        {transaction.type === "income" ? "+" : "-"}{Number(transaction.amount).toLocaleString()} {transaction.currency}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Breakdowns & Debts Grid */}

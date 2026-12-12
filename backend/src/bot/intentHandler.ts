@@ -2,10 +2,11 @@ import { Context } from 'telegraf';
 import { MultiIntentParser, IntentAction } from '../services/multiIntentParser';
 import { createClient } from '@supabase/supabase-js';
 import axios from 'axios';
+import { scheduleRoutineReminders } from '../workers/outboxWorker';
 
 const supabase = createClient(
   process.env.SUPABASE_URL!,
-  process.env.SUPABASE_ANON_KEY!
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const ALLOWED_TELEGRAM_USER_ID = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
@@ -61,7 +62,11 @@ export class IntentHandler {
     try {
       // Get file URL from Telegram
       const fileLink = await ctx.telegram.getFileLink(fileId);
-      const response = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
+      const response = await axios.get(fileLink.href, {
+        responseType: 'arraybuffer',
+        timeout: 30000,
+        maxContentLength: 20 * 1024 * 1024,
+      });
       const audioBuffer = Buffer.from(response.data);
 
       const result = await MultiIntentParser.parseVoice(audioBuffer);
@@ -124,7 +129,39 @@ export class IntentHandler {
             ...action.data,
             telegram_user_id: ALLOWED_TELEGRAM_USER_ID,
           };
-          await supabase.from(action.table).insert(insertData);
+          let result;
+          if (action.table === 'user_settings') {
+            const { data: existingSettings, error: settingsError } = await supabase
+              .from('user_settings')
+              .select('id')
+              .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
+              .maybeSingle();
+            if (settingsError) throw settingsError;
+
+            result = existingSettings
+              ? await supabase
+                  .from('user_settings')
+                  .update(action.data)
+                  .eq('telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
+                  .select()
+                  .single()
+              : await supabase
+                  .from('user_settings')
+                  .insert(insertData)
+                  .select()
+                  .single();
+          } else {
+            result = await supabase
+              .from(action.table)
+              .insert(insertData)
+              .select()
+              .single();
+          }
+
+          if (result.error) throw result.error;
+          if (action.table === 'schedules' && result.data?.status === 'pending') {
+            await scheduleRoutineReminders(result.data);
+          }
         }
 
         pendingConfirmations.delete(chatId);

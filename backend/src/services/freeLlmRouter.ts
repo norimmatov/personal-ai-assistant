@@ -48,12 +48,16 @@ export class FreeLlmRouter {
       });
     }
 
-    const response = await axios.post(url, {
-      contents,
-      generationConfig: {
-        responseMimeType: request.isJson ? 'application/json' : 'text/plain',
+    const response = await axios.post(
+      url,
+      {
+        contents,
+        generationConfig: {
+          responseMimeType: request.isJson ? 'application/json' : 'text/plain',
+        },
       },
-    });
+      { timeout: 30000 }
+    );
 
     const text = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) throw new Error('Empty response from Gemini');
@@ -86,6 +90,7 @@ export class FreeLlmRouter {
           Authorization: `Bearer ${this.GROQ_API_KEY}`,
           'Content-Type': 'application/json',
         },
+        timeout: 30000,
       }
     );
 
@@ -118,6 +123,7 @@ export class FreeLlmRouter {
           Authorization: `Bearer ${this.OPENROUTER_API_KEY}`,
           'Content-Type': 'application/json',
         },
+        timeout: 30000,
       }
     );
 
@@ -133,10 +139,9 @@ export class FreeLlmRouter {
     } catch (error: any) {
       console.error('Gemini failed:', error.message);
 
-      // If it was an audio request, we might need to transcribe it first or just fail
-      // if subsequent providers don't support audio.
-      // For this requirement, we'll assume text fallback is acceptable if audio fails
-      // (or transcription was part of Gemini call).
+      if ('audioBuffer' in request) {
+        throw new Error('Audio analysis failed; text-only fallback providers cannot process audio.');
+      }
 
       try {
         console.log('LLM Router: Falling back to Groq...');
