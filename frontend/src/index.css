@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Eye-friendly night/day color tokens */
+:root {
+  --bg: #F7F8FA;
+  --fg: #1E293B;
+  --primary: #2563eb;
+  --secondary: #64748b;
+  --muted: #94a3b8;
+  --accent: #10b981;
+  --warning: #f59e0b;
+  --card: #ffffff;
+  --border: #E5E7EB;
+}
+
+[data-theme="night"] {
+  --bg: #111622;
+  --fg: #E2E8F0;
+  --primary: #60a5fa;
+  --secondary: #94a3b8;
+  --muted: #64748b;
+  --accent: #34d399;
+  --warning: #fbbf24;
+  --card: #182030;
+  --border: #2A364F;
+}
+
+/* Reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
