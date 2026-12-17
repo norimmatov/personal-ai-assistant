@@ -5,10 +5,8 @@
 -- dynamically via AI intent parsing and natural language commands.
 -- ============================================================================
 
--- Enable required extensions
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
--- Helper function for setting updated_at timestamps
 CREATE OR REPLACE FUNCTION update_updated_at_column()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -19,7 +17,6 @@ $$ LANGUAGE plpgsql;
 
 -- ----------------------------------------------------------------------------
 -- 1. USER SETTINGS
--- Zero manual admin panel rule: Settings are modified strictly via AI intent handling.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS user_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -27,7 +24,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
     notification_interval_minutes INT NOT NULL DEFAULT 30 CHECK (notification_interval_minutes IN (30, 60)),
     theme_mode TEXT NOT NULL DEFAULT 'night' CHECK (theme_mode IN ('night', 'day', 'auto')),
     evening_summary_time TIME NOT NULL DEFAULT '21:00:00',
-    grace_period_minutes INT NOT NULL DEFAULT 10,
+    grace_period_minutes INT NOT NULL DEFAULT 10 CHECK (grace_period_minutes >= 1 AND grace_period_minutes <= 120),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -45,7 +42,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     end_time TIMESTAMPTZ,
     location TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'delayed', 'skipped')),
-    delay_minutes INT DEFAULT 0,
+    delay_minutes INT NOT NULL DEFAULT 0 CHECK (delay_minutes >= 0),
     energy_level TEXT CHECK (energy_level IN ('high', 'medium', 'low')),
     motivation_text TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -57,7 +54,6 @@ CREATE INDEX IF NOT EXISTS idx_schedules_status ON schedules(status);
 
 -- ----------------------------------------------------------------------------
 -- 3. NOTIFICATIONS QUEUE (Outbox Pattern)
--- Robust notification queue with retry counts, critical flag, and delivery state tracking.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS notifications_queue (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -66,7 +62,7 @@ CREATE TABLE IF NOT EXISTS notifications_queue (
     send_at TIMESTAMPTZ NOT NULL,
     status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'sending', 'sent', 'failed', 'expired')),
     message_id BIGINT,
-    retry_count INT NOT NULL DEFAULT 0,
+    retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
     is_critical BOOLEAN NOT NULL DEFAULT FALSE,
     error_log TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -74,12 +70,10 @@ CREATE TABLE IF NOT EXISTS notifications_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_queue_status_send_at ON notifications_queue(status, send_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_queue_user_send_payload
-    ON notifications_queue(telegram_user_id, send_at, payload);
+CREATE INDEX IF NOT EXISTS idx_notifications_queue_user_send_at ON notifications_queue(telegram_user_id, send_at);
 
 -- ----------------------------------------------------------------------------
 -- 4. ACADEMIC: SUBJECTS, SUBJECT MATERIALS & EXAMS/ASSIGNMENTS
--- Subject materials use lazy status ('unread' | 'analyzed') for lazy AI processing.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS subjects (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -97,7 +91,9 @@ CREATE TABLE IF NOT EXISTS subject_materials (
     lazy_status TEXT NOT NULL DEFAULT 'unread' CHECK (lazy_status IN ('unread', 'analyzed')),
     file_url TEXT,
     ai_notes TEXT,
-    quiz_json JSONB,
+    key_points JSONB NOT NULL DEFAULT '[]'::jsonb,
+    formulas JSONB NOT NULL DEFAULT '[]'::jsonb,
+    quiz_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -118,7 +114,6 @@ CREATE INDEX IF NOT EXISTS idx_exams_assignments_due_date ON exams_assignments(d
 
 -- ----------------------------------------------------------------------------
 -- 5. GOALS & DAILY MICRO-STEPS
--- Daily steps are strictly 10-30 min micro-tasks building habits and streaks.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS goals (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -126,7 +121,7 @@ CREATE TABLE IF NOT EXISTS goals (
     title TEXT NOT NULL,
     description TEXT,
     target_date DATE,
-    streak_count INT NOT NULL DEFAULT 0,
+    streak_count INT NOT NULL DEFAULT 0 CHECK (streak_count >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -152,7 +147,7 @@ CREATE TABLE IF NOT EXISTS finance_transactions (
     type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
     category TEXT NOT NULL,
     source TEXT,
-    amount NUMERIC(15, 2) NOT NULL,
+    amount NUMERIC(15, 2) NOT NULL CHECK (amount > 0),
     currency VARCHAR(3) NOT NULL DEFAULT 'UZS',
     transaction_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     description TEXT,
@@ -166,8 +161,8 @@ CREATE TABLE IF NOT EXISTS debts (
     telegram_user_id BIGINT NOT NULL,
     type TEXT NOT NULL CHECK (type IN ('lent', 'borrowed')),
     person_name TEXT NOT NULL,
-    total_amount NUMERIC(15, 2) NOT NULL,
-    remaining_amount NUMERIC(15, 2) NOT NULL,
+    total_amount NUMERIC(15, 2) NOT NULL CHECK (total_amount > 0),
+    remaining_amount NUMERIC(15, 2) NOT NULL CHECK (remaining_amount >= 0),
     due_date DATE,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'partial', 'settled')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -199,14 +194,12 @@ CREATE TABLE IF NOT EXISTS daily_logs (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_logs_user_date ON daily_logs(telegram_user_id, log_date);
 
 -- ----------------------------------------------------------------------------
--- 8. CACHED VISUALS (for study loop visual generation)
--- Stores generated visuals (Mermaid diagrams, flowcharts, image prompts)
--- to avoid redundant API calls
+-- 8. CACHED VISUALS
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS cached_visuals (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     material_id UUID NOT NULL REFERENCES subject_materials(id) ON DELETE CASCADE,
-    visual_type TEXT NOT NULL, -- 'rasm', 'diagramma', 'flowchart', 'barcha vizuallar'
+    visual_type TEXT NOT NULL,
     visual_data TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -215,7 +208,7 @@ CREATE INDEX IF NOT EXISTS idx_cached_visuals_material ON cached_visuals(materia
 CREATE UNIQUE INDEX IF NOT EXISTS idx_cached_visuals_material_type
     ON cached_visuals(material_id, visual_type);
 
--- Backend access uses the service-role key; browser/anon access is denied.
+-- RLS
 ALTER TABLE user_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE schedules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notifications_queue ENABLE ROW LEVEL SECURITY;
@@ -230,9 +223,7 @@ ALTER TABLE brain_dumps ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cached_visuals ENABLE ROW LEVEL SECURITY;
 
--- ----------------------------------------------------------------------------
 -- AUTOMATIC UPDATED_AT TRIGGERS
--- ----------------------------------------------------------------------------
 CREATE OR REPLACE TRIGGER trigger_user_settings_updated_at
     BEFORE UPDATE ON user_settings FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
