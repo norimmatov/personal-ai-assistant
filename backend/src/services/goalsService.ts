@@ -329,6 +329,8 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       .single();
     if (goalError || !goal) throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
 
-    const today = getTashkentDateString(0);
+    const today = getTashkentDateString(0);}
+  }
+}
 
     // Bugungi qadam allaqachon bajarilgan bo'
