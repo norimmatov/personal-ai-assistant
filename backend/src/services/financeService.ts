@@ -482,13 +482,33 @@ Amaliy tejash va moliyaviy maslahat bering.`;
     if (error) return [];
     return data || [];
   }
-
-  static async getDebtSummary(telegramUserId: number): Promise<{
+static async getDebtSummary(telegramUserId: number): Promise<{
     totalOwed: number;
     totalLent: number;
     pendingCount: number;
     overdueCount: number;
   }> {
-    const debts = await this.getDebts(telegramUserId);}
+    const debts = await this.getDebts(telegramUserId);
+    const activeDebts = debts.filter((d) => d.status !== "settled");
+    const todayTashkent = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
+
+    const totalOwed = activeDebts
+      .filter((d) => d.type === "borrowed")
+      .reduce((sum, d) => sum + Number(d.remaining_amount || 0), 0);
+
+    const totalLent = activeDebts
+      .filter((d) => d.type === "lent")
+      .reduce((sum, d) => sum + Number(d.remaining_amount || 0), 0);
+
+    const overdueCount = activeDebts.filter(
+      (d) => d.due_date && String(d.due_date).slice(0, 10) < todayTashkent
+    ).length;
+
+    return {
+      totalOwed,
+      totalLent,
+      pendingCount: activeDebts.length,
+      overdueCount,
+    };
   }
 }
