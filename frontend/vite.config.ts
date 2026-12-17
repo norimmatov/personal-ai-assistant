@@ -5,9 +5,12 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   return {
     plugins: [react()],
-    root: "src",
     envDir: process.cwd(),
     base: "/",
+    build: {
+      outDir: "dist",
+      emptyOutDir: true,
+    },
     server: {
       proxy: {
         "/api": {
