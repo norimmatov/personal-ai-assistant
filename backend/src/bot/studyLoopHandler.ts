@@ -3,49 +3,100 @@ import { FreeLlmRouter } from '../services/freeLlmRouter';
 import { createClient } from '@supabase/supabase-js';
 import * as subjectStudyService from '../services/subjectStudyService';
 
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const allowedUserIdRaw = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
 
-const ALLOWED_TELEGRAM_USER_ID = Number(process.env.ALLOWED_TELEGRAM_USER_ID);
+if (!supabaseUrl || !supabaseServiceKey) {
+  throw new Error('SUPABASE_URL yoki SUPABASE_SERVICE_ROLE_KEY sozlanmagan.');
+}
 
-/**
- * Step 1: Explain Agent via Free LLM
- * Sends clear Uzbek explanation + text diagram + practical example
- * with inline buttons [✅ Tushundim] and [❓ Tushunmadim]
- */
+const supabase = createClient(supabaseUrl, supabaseServiceKey);
+
+function isAuthorized(ctx: Context): boolean {
+  if (!Number.isInteger(allowedUserIdRaw) || allowedUserIdRaw <= 0) {
+    return false;
+  }
+  return ctx.from?.id === allowedUserIdRaw;
+}
+
+function safeJsonParse<T>(raw: string, fallback: T): T {
+  try {
+    const cleaned = raw
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+interface ResourceItem {
+  type?: 'video' | 'article' | 'diagram';
+  title?: string;
+  url?: string;
+  description?: string;
+  language?: 'uz' | 'en' | 'mixed';
+}
+
+interface NotUnderstoodPayload {
+  resources?: ResourceItem[];
+  visual_suggestion?: string;
+}
+
+interface VisualPromptPayload {
+  prompt?: string;
+  format?: string;
+  description?: string;
+}
+
 export async function startExplainLoop(ctx: Context, materialId: string, topic: string) {
-  // Get subject material (analyzed or trigger analysis)
+  if (!isAuthorized(ctx)) {
+    await ctx.reply("Sizda kirish huquqi yo'q.");
+    return;
+  }
+
   const material = await subjectStudyService.getSubjectMaterial(materialId, topic);
 
-  const explanationText = `
-📚 *${material.title}*
+  const keyPointsList = Array.isArray(material.keyPoints) && material.keyPoints.length > 0
+    ? material.keyPoints.map((kp: string, i: number) => `${i + 1}. ${kp}`).join('\n')
+    : 'Asosiy nuqtalar kiritilmagan.';
 
-${material.explanation}
+  const formulasList = Array.isArray(material.formulas) && material.formulas.length > 0
+    ? material.formulas.join('\n')
+    : 'Formulalar topilmadi.';
 
----
+  const quizList = Array.isArray(material.microQuiz) && material.microQuiz.length > 0
+    ? material.microQuiz
+        .map((q: { question?: string; options?: string[] }, i: number) => {
+          const opts = Array.isArray(q.options)
+            ? q.options.map((opt: string, j: number) => `   ${String.fromCharCode(65 + j)}) ${opt}`).join('\n')
+            : '';
+          return `${i + 1}. ${q.question ?? ''}\n${opts}`;
+        })
+        .join('\n\n')
+    : 'Micro-quiz tayyorlanmadi.';
 
-**Asosiy tushuntirishlar:**
-${material.keyPoints.map((kp: string, i: number) => `${i + 1}. ${kp}`).join('\n')}
-
-**Formular:**
-${material.formulas.length > 0 ? material.formulas.join('\n') : 'Formulashun topilmadi'}
-
----
-
-🧪 *Micro-Quiz:*
-${material.microQuiz.map((q: any, i: number) =>
-  `${i + 1}. ${q.question}\n   ${q.options.map((opt: string, j: number) => `   ${String.fromCharCode(65 + j)}) ${opt}`).join('\n')}`
-).join('\n')}
-
----
-
-🤖 AI tushuntirib berdi. Axsomatizaningiz bo'lishi mumkin. Qanday darhol javob berasiz?
-  `.trim();
+  const explanationText = [
+    `📚 ${material.title ?? topic}`,
+    '',
+    String(material.explanation ?? ''),
+    '',
+    'Asosiy tushuntirishlar:',
+    keyPointsList,
+    '',
+    'Formulalar:',
+    formulasList,
+    '',
+    '🧪 Micro-Quiz:',
+    quizList,
+    '',
+    "AI tushuntirib berdi. Savollaringiz bo'lishi mumkin — mavzuni qanchalik tushundingiz?",
+  ].join('\n');
 
   await ctx.reply(explanationText, {
-    parse_mode: 'Markdown',
     reply_markup: {
       inline_keyboard: [
         [
@@ -57,168 +108,179 @@ ${material.microQuiz.map((q: any, i: number) =>
   });
 }
 
-/**
- * Step 2: Search Agent on "Tushunmadim"
- * Queries free search to return relevant Uzbek/English videos, articles,
- * and existing diagrams with [✅ Tushundim] and [❓ Tushunmadim]
- */
 export async function handleNotUnderstood(ctx: Context, materialId: string, topic: string) {
-  // Search for relevant resources using Free LLM with web search capabilities
-  const response = await FreeLlmRouter.generate({
-    systemPrompt: `Siz mezonlarni qidiruvchi AI asistentsiz. Foydalanuvchi "${topic}" mavzusida tushunmagan.
-    Shunga oid quyidagilarni toping:
-    1. 2-3 ta zo'l havolali video (YouTube yoki alternatives)
-    2. 2-3 ta maqolasi (uzb/ingliz tili)
-    3. Diagramma yoki vizual raster bildirishnoma
-    4. Ha bu hajmdan toliq tushuntirsa "Hammasi biraga" ko'rinishini taklif qiling
+  if (!isAuthorized(ctx)) {
+    await ctx.reply("Sizda kirish huquqi yo'q.");
+    return;
+  }
 
-    JAVOB FORMATI (JSON):
+  const response = await FreeLlmRouter.generate({
+    systemPrompt: `Siz o'quv mavzularini tushuntirishga yordam beruvchi AI assistentsiz.
+Foydalanuvchi "${topic}" mavzusida tushunmagan.
+DIQQAT: Havola (url) yozganda faqat ishonchli va aniq biladigan manbalarni bering; agar aniq URL ishonchli bo'lmasa, url o'rniga qidiruv so'rovi yoki bo'sh satr ("") yozing — yolg'on URL o'ylab topmang.
+
+Quyidagilarni tayyorlang:
+1. 2-3 ta foydali video mavzu/manba (YouTube yoki muqobil)
+2. 2-3 ta foydali maqola/qo'llanma (o'zbek yoki ingliz tilida)
+3. Vizual tushuntirish taklifi (diagramma, blok-sxema yoki hammasi birga)
+
+JAVOB FORMATI (faqat JSON):
+{
+  "resources": [
     {
-      "resources": [
-        {
-          "type": "video|article|diagram",
-          "title": "sarlavha",
-          "url": "hovol link",
-          "description": "qisqacha tavsif",
-          "language": "uz|en|mixed"
-        }
-      ],
-      "visual_suggestion": "vizual rasm|diagramma|blok-sxema|hammasi biraga"
-    }`,
-    userPrompt: `Mavzu: ${topic}. Men ushbu mavzuda tushunmadiym. Ilm va tushuntirish resurslarini qidiram.`,
+      "type": "video|article|diagram",
+      "title": "sarlavha",
+      "url": "",
+      "description": "qisqacha tavsif",
+      "language": "uz|en|mixed"
+    }
+  ],
+  "visual_suggestion": "vizual rasm|diagramma|blok-sxema|hammasi birga"
+}`,
+    userPrompt: `Mavzu: ${topic}. Men ushbu mavzuni tushunmadim. Tushunishni osonlashtiradigan manbalar va vizual ko'rinish taklif qiling.`,
     isJson: true,
   });
 
-  const parsed = JSON.parse(response);
-  const resources = parsed.resources || [];
+  const parsed = safeJsonParse<NotUnderstoodPayload>(response, { resources: [] });
+  const resources = Array.isArray(parsed.resources) ? parsed.resources : [];
 
-  let searchText = '🔍 *Tushunmadim: Qo\'llanma va videolar:*\n\n';
+  const resourceLines =
+    resources.length > 0
+      ? resources
+          .map((res, i) => {
+            const langLabel =
+              res.language === 'uz'
+                ? "[🇺🇿 O'zbek]"
+                : res.language === 'en'
+                  ? '[🇬🇧 English]'
+                  : '[🌐 Umumiy]';
+            const linkPart = res.url ? `\n   🔗 ${res.url}` : '';
+            const descPart = res.description ? `\n   📝 ${res.description}` : '';
+            return `${i + 1}. ${langLabel} ${res.title ?? 'Manba'}${linkPart}${descPart}`;
+          })
+          .join('\n\n')
+      : "Qo'shimcha manbalar ro'yxati shakllantirilmadi.";
 
-  resources.forEach((res: any, i: number) => {
-    const langLabel = res.language === 'uz' ? '🇺🇿 O\'zbek' : res.language === 'en' ? '🇬🇧 English' : '';
-    searchText += `
-${i + 1}. [${langLabel}] ${res.title}
-   ${res.url}
-   📝 ${res.description}
-`;
-  });
-
-  searchText += `\nQaysi mavzuni o\'rganishim mumkin?\n\n`;
-
-  // Add visual format selector
-  searchText += `
-🖼 * vizual rasm*
-📊 * diagramma*
-🔀 * blok-sxema*
-🌟 * hammasi biraga*
-
-Qaysi formatni istaysiz?`;
+  const searchText = [
+    '🔍 Tushunmadim — qo‘shimcha manbalar va vizual yordam:',
+    '',
+    resourceLines,
+    '',
+    'Qaysi vizual formatda tushuntirib beray?',
+    '🖼 Vizual rasm | 📊 Diagramma | 🔀 Blok-sxema | 🌟 Hammasi birga',
+  ].join('\n');
 
   await ctx.reply(searchText, {
-    parse_mode: 'Markdown',
     reply_markup: {
       inline_keyboard: [
-        ...resources.map((_res: any, i: number) => [
-          { text: `✅ Tushundim (${i + 1}-savol)`, callback_data: `study_understood_${materialId}` },
-        ]),
+        [{ text: '✅ Tushundim', callback_data: `study_understood_${materialId}` }],
         [
           { text: '🖼 Vizual rasm', callback_data: `vis_image_${materialId}` },
           { text: '📊 Diagramma', callback_data: `vis_diagram_${materialId}` },
         ],
         [
           { text: '🔀 Blok-sxema', callback_data: `vis_flowchart_${materialId}` },
-          { text: '🌟 Hammasi biraga', callback_data: `vis_all_${materialId}` },
+          { text: '🌟 Hammasi birga', callback_data: `vis_all_${materialId}` },
         ],
       ],
     },
   });
 }
 
-/**
- * Step 3: Visual Format Selector
- * Presents choices: [🖼 Vizual rasm], [📊 Diagramma], [🔀 Blok-sxema], [🌟 Hammasi birdan]
- * When selected, generate/render the requested visuals and cache in Supabase Storage
- */
-export async function handleVisualSelector(ctx: Context, materialId: string, format: 'image' | 'diagram' | 'flowchart' | 'all') {
+export async function handleVisualSelector(
+  ctx: Context,
+  materialId: string,
+  format: 'image' | 'diagram' | 'flowchart' | 'all'
+) {
+  if (!isAuthorized(ctx)) {
+    await ctx.reply("Sizda kirish huquqi yo'q.");
+    return;
+  }
+
   const { data: material } = await supabase
     .from('subject_materials')
     .select('title, ai_notes, subjects!inner(telegram_user_id)')
     .eq('id', materialId)
-    .eq('subjects.telegram_user_id', ALLOWED_TELEGRAM_USER_ID)
-    .single();
+    .eq('subjects.telegram_user_id', allowedUserIdRaw)
+    .maybeSingle();
 
-  // Generate visual prompt using Free LLM
+  const subjectTitle = material?.title || 'O‘quv mavzusi';
+  const notesContext = material?.ai_notes ? String(material.ai_notes).slice(0, 600) : '';
+
   const promptResponse = await FreeLlmRouter.generate({
-    systemPrompt: `Siz grafik dizayn va vizual yaratuvchi AI asistentsiz. Foydalanuvchi "${material?.title || 'noma'}"
-    mavzusidagi tushuntirish uchun quyidagilarni visualize qiling:
+    systemPrompt: `Siz o'quv mavzulari bo'yicha vizual sxema va tushuntirish tayyorlovchi AI assistentsiz.
+Mavzu: "${subjectTitle}".
+Format: ${format}.
 
-    1. Mavzuni oson tushunishda yordam beradigan texnik diagramma
-    2. Bosqich- bosqich bosqichiy sxema (flowchart)
-    3. Asosiy tushuntirishlarni o'z ichiga oluvchi vizual bildirishnoma
-
-    Format: ${format === 'image' ? 'rasm' : format === 'diagram' ? 'Mermaid diagramma' : format === 'flowchart' ? 'Flowchart' : 'barcha vizual tuzilmalari'}
-
-    OUTPUT: JSON { "prompt": "visual prompt text", "format": "selected_format", "description": "qisqa tavsif" }`,
-    userPrompt: `Mavzu: ${material?.title || 'noma'}. Bu mavzu uchun vizual tuziling.`,
+JAVOB FORMATI (faqat JSON):
+{
+  "prompt": "vizual tavsif",
+  "format": "${format}",
+  "description": "qisqa izoh"
+}`,
+    userPrompt: `Mavzu: ${subjectTitle}\nQo'shimcha qaydlar: ${notesContext}`,
     isJson: true,
   });
 
-  const parsedPrompt = JSON.parse(promptResponse);
-  const visualPrompt = parsedPrompt.prompt || `Mavzu: ${material?.title || 'noma'}. Tushuntirish uchun diagramma.`;
+  const parsedPrompt = safeJsonParse<VisualPromptPayload>(promptResponse, {});
+  const visualPrompt = parsedPrompt.prompt || `${subjectTitle} mavzusi bo'yicha vizual tushuntirish`;
 
-  // Generate the visual (using free image endpoint or Mermaid/diagram rendering)
-  // For this implementation, we'll create a Mermaid diagram or description
   let visualContent: string;
   let visualType: string;
 
   switch (format) {
     case 'image':
-      // Free image generation via Cloudflare Workers AI or similar
-      visualContent = await generateFreeImage(visualPrompt);
+      visualContent = await buildImageConcept(subjectTitle, visualPrompt);
       visualType = 'rasm';
       break;
     case 'diagram':
-      visualContent = await generateMermaidDiagram(visualPrompt);
+      visualContent = await buildDiagramText(subjectTitle, visualPrompt);
       visualType = 'diagramma';
       break;
     case 'flowchart':
-      visualContent = await generateFlowchart(visualPrompt);
+      visualContent = await buildFlowchartText(subjectTitle, visualPrompt);
       visualType = 'flowchart';
       break;
     case 'all':
     default:
-      visualContent = await generateAllVisuals(visualPrompt);
+      visualContent = [
+        await buildImageConcept(subjectTitle, visualPrompt),
+        '',
+        await buildDiagramText(subjectTitle, visualPrompt),
+        '',
+        await buildFlowchartText(subjectTitle, visualPrompt),
+      ].join('\n');
       visualType = 'barcha vizuallar';
       break;
   }
 
-  // Cache the visual in Supabase Storage as JSON metadata
   const { error } = await supabase
     .from('cached_visuals')
-    .upsert({
-      material_id: materialId,
-      visual_type: visualType,
-      visual_data: visualContent,
-      created_at: new Date().toISOString(),
-    }, {
-      onConflict: 'material_id,visual_type',
-    });
+    .upsert(
+      {
+        material_id: materialId,
+        visual_type: visualType,
+        visual_data: visualContent,
+        created_at: new Date().toISOString(),
+      },
+      {
+        onConflict: 'material_id,visual_type',
+      }
+    );
 
   if (error) {
     console.error('[studyLoopHandler] Failed to cache visual:', error);
   }
 
-  // Send the visual to user with [✅ Tushundim] button
-  const caption = `
-🖼 *${visualType}*
-
-${visualContent}
-
-✅ *Tushundim* tugmasini bosganda, mavzugi istalgan vaqtda qayta surib ko'rishingiz mumkin.
-`;
+  const caption = [
+    `🖼 Vizual material (${visualType}):`,
+    '',
+    visualContent,
+    '',
+    "Mavzu tushunarli bo'lsa, «✅ Tushundim» tugmasini bosing.",
+  ].join('\n');
 
   await ctx.reply(caption, {
-    parse_mode: 'Markdown',
     reply_markup: {
       inline_keyboard: [
         [{ text: '✅ Tushundim', callback_data: `study_understood_${materialId}` }],
@@ -227,53 +289,35 @@ ${visualContent}
   });
 }
 
-/** Generate a free image prompt response (placeholder for actual API call) */
-async function generateFreeImage(prompt: string): Promise<string> {
-  // In production: call Cloudflare Workers AI free neurons, Pollinations, etc.
-  // For now, return a descriptive placeholder
-  return `🎨 Qurilma yordamida yaratildi: "${prompt.substring(0, 50)}..."`;
+async function buildImageConcept(title: string, promptText: string): Promise<string> {
+  return `🎨 Rasm g'oyasi (${title}): ${promptText}`;
 }
 
-/** Generate Mermaid diagram */
-async function generateMermaidDiagram(prompt: string): Promise<string> {
-  // Extract key elements from prompt for mermaid
-  const diagram = `
-%% ${prompt}
-flowchart TD
-    A[Boshlang\'ich ma'lumot] --> B[Asosiy tushunchi]
-    B --> C[Formula dasturlash]
-    C --> D[Natija va yaqini]
-    D --> E[Xulosa]
-`;
-  return diagram.replace(/%%/, '').trim();
+async function buildDiagramText(title: string, promptText: string): Promise<string> {
+  return [
+    `📊 Diagramma — ${title}:`,
+    `[Asosiy tushuncha: ${title}]`,
+    '   ├── Kirish / Shartlar',
+    '   ├── Asosiy jarayon / Formula',
+    `   └── Yakuniy natija (${promptText.slice(0, 80)})`,
+  ].join('\n');
 }
 
-/** Generate flowchart */
-async function generateFlowchart(prompt: string): Promise<string> {
-  return `
-%% Flowchart for: ${prompt}
-flowchart TD
-    A --> B[Kuzatish]
-    B --> C{[Qabul qilinadi mi?]}
-    C -- Ha --> D[Amaliy ta\'minot]
-    C -- Yo\'q --> E[ qaytadan urunish]
-    D --> F[Xulosa]
-`;
+async function buildFlowchartText(title: string, promptText: string): Promise<string> {
+  return [
+    `🔀 Blok-sxema — ${title}:`,
+    '1. Boshlash -> Mavzu shartini aniqlash',
+    '2. Qaror -> Qoida yoki formula qo‘llanadimi?',
+    '   ├── Ha -> Hisoblash / Tahlil qilish',
+    `   └── Yo'q -> Qo'shimcha shartni tekshirish (${promptText.slice(0, 60)})`,
+    '3. Natijani tekshirish -> Yakun',
+  ].join('\n');
 }
 
-/** Generate all visual types */
-async function generateAllVisuals(prompt: string): Promise<string> {
-  return `
-🖼 **Rasm tushunchasi:** ${prompt.substring(0, 80)}...
-📊 **Mermaid diagramma:**
-%% ${prompt}
-flowchart TD
-    A --> B
-🔀 **Blok-sxema:** Boshlanish -> Ishlagan/qabul qilinmagan -> Xulosa
-`;
-}
-
-// Export callback handlers for the visual buttons
 export async function handleVisualCallback(ctx: Context, materialId: string, format: string) {
-  await handleVisualSelector(ctx, materialId, format as 'image' | 'diagram' | 'flowchart' | 'all');
+  const normalizedFormat =
+    format === 'image' || format === 'diagram' || format === 'flowchart' || format === 'all'
+      ? format
+      : 'all';
+  await handleVisualSelector(ctx, materialId, normalizedFormat);
 }
