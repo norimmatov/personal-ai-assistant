@@ -489,4 +489,6 @@ Amaliy tejash va moliyaviy maslahat bering.`;
     pendingCount: number;
     overdueCount: number;
   }> {
-    const debts = await this.getDebts(telegramUserId);
+    const debts = await this.getDebts(telegramUserId);}
+  }
+}
