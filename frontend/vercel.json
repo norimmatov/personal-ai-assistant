@@ -10,7 +10,7 @@
   "routes": [
     {
       "src": "/api/(.*)",
-      "dest": "https://shaxsiy-ai-yordamchi-backend.onrender.com/api/$1"
+      "dest": "https://personal-ai-assistant-yupy.onrender.com"
     },
     {
       "src": "/(.*)",
