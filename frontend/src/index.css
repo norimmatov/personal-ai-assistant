@@ -3,19 +3,22 @@
 @tailwind utilities;
 
 /* Eye-friendly night/day color tokens */
-:root {
+:root,
+[data-theme="day"] {
+  color-scheme: light;
   --bg: #F7F8FA;
   --fg: #1E293B;
   --primary: #2563eb;
-  --secondary: #64748b;
-  --muted: #94a3b8;
-  --accent: #10b981;
-  --warning: #f59e0b;
+  --secondary: #475569;
+  --muted: #64748b;
+  --accent: #059669;
+  --warning: #d97706;
   --card: #ffffff;
-  --border: #E5E7EB;
+  --border: #E2E8F0;
 }
 
 [data-theme="night"] {
+  color-scheme: dark;
   --bg: #111622;
   --fg: #E2E8F0;
   --primary: #60a5fa;
@@ -27,6 +30,15 @@
   --border: #2A364F;
 }
 
+@layer base {
+  html,
+  body {
+    background-color: var(--bg);
+    color: var(--fg);
+    overflow-x: hidden;
+  }
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -35,5 +47,6 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
