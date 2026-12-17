@@ -132,7 +132,6 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       rawSteps = [];
     }
 
-    // Har doim 30 ta qadam va aniq Asia/Tashkent sanalarini kafolatlaymiz
     const stepsToInsert = Array.from({ length: 30 }, (_, i) => {
       const s = rawSteps[i];
       const duration = Number(s?.duration_minutes);
@@ -224,7 +223,6 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       throw new Error("Sizda kirish huquqi yo'q.");
     }
 
-    // Agar allaqachon bajarilgan bo'lsa, completed_at ni o'zgartirmaymiz
     if (step.is_completed) {
       const { goals: _goals, ...cleanStep } = step;
       return cleanStep as GoalDailyStep;
@@ -327,10 +325,33 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       .eq("id", goalId)
       .eq("telegram_user_id", telegramUserId)
       .single();
-    if (goalError || !goal) throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
 
-    const today = getTashkentDateString(0);}
+    if (goalError || !goal) {
+      throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
+    }
+
+    const today = getTashkentDateString(0);
+
+    const { data: todayCompleted } = await supabase
+      .from("goal_daily_steps")
+      .select("id")
+      .eq("goal_id", goalId)
+      .eq("date", today)
+      .eq("is_completed", true)
+      .maybeSingle();
+
+    const startOffsetDays = todayCompleted ? 1 : 0;
+    const deleteFromDate = getTashkentDateString(startOffsetDays);
+
+    const { error: deleteError } = await supabase
+      .from("goal_daily_steps")
+      .delete()
+      .eq("goal_id", goalId)
+      .gte("date", deleteFromDate)
+      .eq("is_completed", false);
+
+    if (deleteError) throw deleteError;
+
+    return this.generateDailyStepsForGoal(goalId, newInput, startOffsetDays);
   }
 }
-
-    // Bugungi qadam allaqachon bajarilgan bo'
