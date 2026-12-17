@@ -6,6 +6,26 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
+function getTashkentDateString(offsetDays = 0): string {
+  const base = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
+  if (offsetDays === 0) return base;
+  const d = new Date(`${base}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+function safeParseSteps(raw: string): Array<{ step_title?: string; duration_minutes?: number }> {
+  const cleaned = raw
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const parsed = JSON.parse(cleaned);
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.steps)) return parsed.steps;
+  throw new Error("Invalid steps JSON structure");
+}
+
 export interface Goal {
   id: string;
   telegram_user_id: number;
@@ -33,24 +53,11 @@ export interface CreateGoalInput {
   target_date?: string;
 }
 
-export interface CreateDailyStepInput {
-  step_title: string;
-  duration_minutes?: number;
-  date?: string;
-}
-
 export interface DailyStepWithProgress extends GoalDailyStep {
   progress_percentage: number;
 }
 
-/**
- * Goals Service - Handles long-term goals and daily micro-steps (10-30 min)
- * Separate from academic subjects; focuses on personal development, skills, languages, etc.
- */
 export class GoalsService {
-  /**
-   * Get all goals for the user
-   */
   static async getGoals(telegramUserId: number): Promise<Goal[]> {
     const { data, error } = await supabase
       .from("goals")
@@ -62,9 +69,6 @@ export class GoalsService {
     return data || [];
   }
 
-  /**
-   * Create a new goal and generate initial daily micro-steps via AI
-   */
   static async createGoal(
     telegramUserId: number,
     input: CreateGoalInput
@@ -83,7 +87,6 @@ export class GoalsService {
 
     if (error) throw error;
 
-    // Generate daily micro-steps for the next 30 days using AI
     if (data) {
       await this.generateDailyStepsForGoal(data.id, input);
     }
@@ -91,29 +94,30 @@ export class GoalsService {
     return data!;
   }
 
-  /**
-   * Generate daily micro-steps (10-30 min) for a goal using freeLlmRouter
-   * Called when goal is created or updated
-   */
   static async generateDailyStepsForGoal(
     goalId: string,
-    goalInput: CreateGoalInput
+    goalInput: CreateGoalInput,
+    startOffsetDays = 0
   ): Promise<GoalDailyStep[]> {
-    const today = new Date();
-    const tashkentDate = today.toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
+    const startDate = getTashkentDateString(startOffsetDays);
 
     const systemPrompt = `You are an expert goal-setting coach. Break down the user's long-term goal into 30 daily micro-steps, each taking 10-30 minutes.
-Return ONLY a valid JSON array of objects with: step_title (string), duration_minutes (number 10-30), date (YYYY-MM-DD).
+Return ONLY a valid JSON object:
+{
+  "steps": [
+    { "step_title": "string", "duration_minutes": 15 }
+  ]
+}
 Language: Uzbek. Focus on practical, actionable steps that build momentum.`;
 
     const userPrompt = `Goal: ${goalInput.title}
 Description: ${goalInput.description || "Yo'q"}
 Target date: ${goalInput.target_date || "Belgilanmagan"}
-Start date: ${tashkentDate}
+Start date: ${startDate}
 
 Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
 
-    let steps: { step_title: string; duration_minutes: number; date: string }[] = [];
+    let rawSteps: Array<{ step_title?: string; duration_minutes?: number }> = [];
 
     try {
       const response = await FreeLlmRouter.generate({
@@ -122,36 +126,28 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
         isJson: true,
       });
 
-      steps = JSON.parse(response);
-
-      // Validate and clamp duration
-      steps = steps.map((s) => ({
-        ...s,
-        duration_minutes: Math.max(10, Math.min(30, s.duration_minutes || 15)),
-      }));
+      rawSteps = safeParseSteps(response).slice(0, 30);
     } catch (error) {
       console.error("[GoalsService] AI generation failed, using fallback:", error);
-      // Fallback: simple generic steps
-      steps = Array.from({ length: 30 }, (_, i) => {
-        const date = new Date(today);
-        date.setDate(date.getDate() + i);
-        const dateStr = date.toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-        return {
-          step_title: `${goalInput.title} uchun ${i + 1}-kun mashqi`,
-          duration_minutes: 15,
-          date: dateStr,
-        };
-      });
+      rawSteps = [];
     }
 
-    // Insert steps into database
-    const stepsToInsert = steps.map((s) => ({
-      goal_id: goalId,
-      step_title: s.step_title,
-      duration_minutes: s.duration_minutes,
-      date: s.date,
-      is_completed: false,
-    }));
+    // Har doim 30 ta qadam va aniq Asia/Tashkent sanalarini kafolatlaymiz
+    const stepsToInsert = Array.from({ length: 30 }, (_, i) => {
+      const s = rawSteps[i];
+      const duration = Number(s?.duration_minutes);
+      const clampedDuration = Number.isFinite(duration)
+        ? Math.max(10, Math.min(30, Math.round(duration)))
+        : 15;
+
+      return {
+        goal_id: goalId,
+        step_title: s?.step_title?.trim() || `${goalInput.title} uchun ${i + 1}-kun mashqi`,
+        duration_minutes: clampedDuration,
+        date: getTashkentDateString(startOffsetDays + i),
+        is_completed: false,
+      };
+    });
 
     const { data, error } = await supabase
       .from("goal_daily_steps")
@@ -162,9 +158,6 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
     return data || [];
   }
 
-  /**
-   * Get daily steps for a specific goal
-   */
   static async getDailySteps(goalId: string, telegramUserId: number): Promise<GoalDailyStep[]> {
     const { data: goal, error: goalError } = await supabase
       .from("goals")
@@ -185,11 +178,8 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
     return data || [];
   }
 
-  /**
-   * Get today's daily steps across all goals
-   */
   static async getTodaysSteps(telegramUserId: number): Promise<DailyStepWithProgress[]> {
-    const tashkentToday = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
+    const tashkentToday = getTashkentDateString(0);
 
     const { data: goals, error: goalsError } = await supabase
       .from("goals")
@@ -216,14 +206,10 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
     }));
   }
 
-  /**
-   * Complete a daily step - updates progress, streak, and completed_at
-   */
   static async completeDailyStep(
     stepId: string,
     telegramUserId: number
   ): Promise<GoalDailyStep> {
-    // Verify step belongs to user's goal
     const { data: step, error: stepError } = await supabase
       .from("goal_daily_steps")
       .select("*, goals!inner(telegram_user_id)")
@@ -238,13 +224,17 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       throw new Error("Sizda kirish huquqi yo'q.");
     }
 
-    const completedAt = new Date().toISOString();
+    // Agar allaqachon bajarilgan bo'lsa, completed_at ni o'zgartirmaymiz
+    if (step.is_completed) {
+      const { goals: _goals, ...cleanStep } = step;
+      return cleanStep as GoalDailyStep;
+    }
 
     const { data, error } = await supabase
       .from("goal_daily_steps")
       .update({
         is_completed: true,
-        completed_at: completedAt,
+        completed_at: new Date().toISOString(),
       })
       .eq("id", stepId)
       .select()
@@ -252,34 +242,32 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
 
     if (error) throw error;
 
-    // Update goal streak
     await this.updateGoalStreak(step.goal_id);
-
     return data!;
   }
 
-  /**
-   * Update goal streak count based on consecutive completed days
-   */
   static async updateGoalStreak(goalId: string): Promise<void> {
     const { data: steps, error } = await supabase
       .from("goal_daily_steps")
       .select("date, is_completed")
       .eq("goal_id", goalId)
+      .eq("is_completed", true)
       .order("date", { ascending: false });
 
     if (error || !steps?.length) return;
 
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-    let checkDate = today;
-    const completedDates = new Set(steps.filter((step) => step.is_completed).map((step) => step.date));
+    const today = getTashkentDateString(0);
+    const completedDates = new Set(steps.map((step) => step.date));
+
     const previousDate = (date: string) => {
       const previous = new Date(`${date}T00:00:00.000Z`);
       previous.setUTCDate(previous.getUTCDate() - 1);
       return previous.toISOString().slice(0, 10);
     };
 
+    let checkDate = today;
     if (!completedDates.has(checkDate)) checkDate = previousDate(checkDate);
+
     let streak = 0;
     while (completedDates.has(checkDate)) {
       streak++;
@@ -292,10 +280,10 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       .eq("id", goalId);
   }
 
-  /**
-   * Get goal progress summary (for dashboard)
-   */
-  static async getGoalProgress(goalId: string, telegramUserId: number): Promise<{
+  static async getGoalProgress(
+    goalId: string,
+    telegramUserId: number
+  ): Promise<{
     totalSteps: number;
     completedSteps: number;
     streak: number;
@@ -328,9 +316,6 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
     };
   }
 
-  /**
-   * Regenerate/adapt daily steps for a goal (when goal is updated)
-   */
   static async regenerateDailySteps(
     goalId: string,
     newInput: CreateGoalInput,
@@ -344,17 +329,6 @@ Generate 30 daily micro-steps (10-30 min each) in Uzbek.`;
       .single();
     if (goalError || !goal) throw new Error("Maqsad topilmadi yoki sizga tegishli emas.");
 
-    // Delete future uncompleted steps
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Tashkent" });
-    const { error: deleteError } = await supabase
-      .from("goal_daily_steps")
-      .delete()
-      .eq("goal_id", goalId)
-      .gte("date", today)
-      .eq("is_completed", false);
-    if (deleteError) throw deleteError;
+    const today = getTashkentDateString(0);
 
-    // Generate new steps
-    return this.generateDailyStepsForGoal(goalId, newInput);
-  }
-}
+    // Bugungi qadam allaqachon bajarilgan bo'
