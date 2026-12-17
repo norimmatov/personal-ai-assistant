@@ -4,6 +4,7 @@ export interface LlmRequest {
   systemPrompt: string;
   userPrompt: string;
   isJson?: boolean;
+  temperature?: number;
 }
 
 export interface LlmAudioRequest extends LlmRequest {
@@ -12,151 +13,174 @@ export interface LlmAudioRequest extends LlmRequest {
 }
 
 export class FreeLlmRouter {
-  private static readonly GOOGLE_API_KEY = process.env.GEMINI_API_KEY;
-  private static readonly GROQ_API_KEY = process.env.GROQ_API_KEY;
-  private static readonly OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+  /**
+   * Xatolik logini tozalash (API kalitlari chiqib ketmasligi uchun)
+   */
+  private static formatError(error: any): string {
+    const status = error?.response?.status;
+    const data = error?.response?.data;
+    if (status) {
+      return `HTTP ${status} - ${typeof data === 'string' ? data : JSON.stringify(data?.error ?? data)}`;
+    }
+    return error?.message || 'Unknown error';
+  }
 
   /**
-   * Primary: Gemini 1.5 Flash
+   * Primary: Gemini Flash
    */
   private static async callGemini(request: LlmRequest | LlmAudioRequest): Promise<string> {
-    if (!this.GOOGLE_API_KEY) throw new Error('GEMINI_API_KEY is not set');
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) throw new Error('GEMINI_API_KEY is not set');
 
-    const model = 'gemini-1.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.GOOGLE_API_KEY}`;
+    const model = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
-    const contents: any[] = [];
-
-    // Add audio if present
+    const parts: any[] = [];
     if ('audioBuffer' in request) {
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            inlineData: {
-              mimeType: request.audioMimeType,
-              data: request.audioBuffer.toString('base64'),
-            },
-          },
-          { text: `${request.systemPrompt}\n\n${request.userPrompt}` },
-        ],
-      });
-    } else {
-      contents.push({
-        role: 'user',
-        parts: [{ text: `${request.systemPrompt}\n\n${request.userPrompt}` }],
+      parts.push({
+        inlineData: {
+          mimeType: request.audioMimeType,
+          data: request.audioBuffer.toString('base64'),
+        },
       });
     }
+    parts.push({ text: request.userPrompt });
 
     const response = await axios.post(
       url,
       {
-        contents,
+        systemInstruction: {
+          parts: [{ text: request.systemPrompt }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts,
+          },
+        ],
         generationConfig: {
           responseMimeType: request.isJson ? 'application/json' : 'text/plain',
+          temperature: request.temperature ?? (request.isJson ? 0.1 : 0.7),
         },
       },
-      { timeout: 30000 }
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        timeout: 30000,
+      }
     );
 
     const text = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) throw new Error('Empty response from Gemini');
-    return text;
+    return text.trim();
   }
 
   /**
    * Fallback #1: Groq (Llama 3.3 70B)
-   * Note: Groq doesn't support direct audio buffer in chat completion easily without Whisper.
-   * For simplicity, this fallback will only handle text if it's a fallback from audio failure.
    */
   private static async callGroq(request: LlmRequest): Promise<string> {
-    if (!this.GROQ_API_KEY) throw new Error('GROQ_API_KEY is not set');
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) throw new Error('GROQ_API_KEY is not set');
 
     const url = 'https://api.groq.com/openai/v1/chat/completions';
-    const model = 'llama-3.3-70b-versatile';
+    const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
 
-    const response = await axios.post(
-      url,
-      {
-        model,
-        messages: [
-          { role: 'system', content: request.systemPrompt },
-          { role: 'user', content: request.userPrompt },
-        ],
-        response_format: request.isJson ? { type: 'json_object' } : undefined,
+    const payload: Record<string, any> = {
+      model,
+      messages: [
+        { role: 'system', content: request.systemPrompt },
+        { role: 'user', content: request.userPrompt },
+      ],
+      temperature: request.temperature ?? (request.isJson ? 0.1 : 0.7),
+    };
+
+    if (request.isJson) {
+      payload.response_format = { type: 'json_object' };
+    }
+
+    const response = await axios.post(url, payload, {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
       },
-      {
-        headers: {
-          Authorization: `Bearer ${this.GROQ_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 30000,
-      }
-    );
+      timeout: 30000,
+    });
 
     const text = response.data?.choices?.[0]?.message?.content;
     if (!text) throw new Error('Empty response from Groq');
-    return text;
+    return text.trim();
   }
 
   /**
-   * Fallback #2: OpenRouter (Gemini Flash 1.5 Free)
+   * Fallback #2: OpenRouter
    */
   private static async callOpenRouter(request: LlmRequest): Promise<string> {
-    if (!this.OPENROUTER_API_KEY) throw new Error('OPENROUTER_API_KEY is not set');
+    const apiKey = process.env.OPENROUTER_API_KEY;
+    if (!apiKey) throw new Error('OPENROUTER_API_KEY is not set');
 
     const url = 'https://openrouter.ai/api/v1/chat/completions';
-    const model = 'google/gemini-flash-1.5:free';
+    const model = process.env.OPENROUTER_MODEL || 'google/gemini-flash-1.5:free';
 
-    const response = await axios.post(
-      url,
-      {
-        model,
-        messages: [
-          { role: 'system', content: request.systemPrompt },
-          { role: 'user', content: request.userPrompt },
-        ],
-        response_format: request.isJson ? { type: 'json_object' } : undefined,
+    const payload: Record<string, any> = {
+      model,
+      messages: [
+        { role: 'system', content: request.systemPrompt },
+        { role: 'user', content: request.userPrompt },
+      ],
+      temperature: request.temperature ?? (request.isJson ? 0.1 : 0.7),
+    };
+
+    const response = await axios.post(url, payload, {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.FRONTEND_URL || 'https://uzbek-ai-navigator.local',
+        'X-Title': 'Uzbek AI Daily Navigator',
       },
-      {
-        headers: {
-          Authorization: `Bearer ${this.OPENROUTER_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        timeout: 30000,
-      }
-    );
+      timeout: 30000,
+    });
 
     const text = response.data?.choices?.[0]?.message?.content;
     if (!text) throw new Error('Empty response from OpenRouter');
-    return text;
+    return text.trim();
   }
 
   public static async generate(request: LlmRequest | LlmAudioRequest): Promise<string> {
+    const errors: string[] = [];
+
     try {
-      console.log('LLM Router: Trying Gemini...');
+      console.log('[LLM Router] Trying Gemini...');
       return await this.callGemini(request);
-    } catch (error: any) {
-      console.error('Gemini failed:', error.message);
+    } catch (error) {
+      const msg = this.formatError(error);
+      errors.push(`Gemini: ${msg}`);
+      console.error('[LLM Router] Gemini failed:', msg);
 
       if ('audioBuffer' in request) {
-        throw new Error('Audio analysis failed; text-only fallback providers cannot process audio.');
-      }
-
-      try {
-        console.log('LLM Router: Falling back to Groq...');
-        return await this.callGroq(request);
-      } catch (groqError: any) {
-        console.error('Groq failed:', groqError.message);
-
-        try {
-          console.log('LLM Router: Falling back to OpenRouter...');
-          return await this.callOpenRouter(request);
-        } catch (orError: any) {
-          console.error('OpenRouter failed:', orError.message);
-          throw new Error('All LLM providers failed.');
-        }
+        throw new Error(`Audio analysis failed (${msg}); text-only fallbacks cannot process raw audio.`);
       }
     }
+
+    try {
+      console.log('[LLM Router] Falling back to Groq...');
+      return await this.callGroq(request);
+    } catch (error) {
+      const msg = this.formatError(error);
+      errors.push(`Groq: ${msg}`);
+      console.error('[LLM Router] Groq failed:', msg);
+    }
+
+    try {
+      console.log('[LLM Router] Falling back to OpenRouter...');
+      return await this.callOpenRouter(request);
+    } catch (error) {
+      const msg = this.formatError(error);
+      errors.push(`OpenRouter: ${msg}`);
+      console.error('[LLM Router] OpenRouter failed:', msg);
+    }
+
+    throw new Error(`All LLM providers failed. Details: ${errors.join(' | ')}`);
   }
 }
